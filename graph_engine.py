@@ -1,7 +1,9 @@
 import os
 import json
 import random
-from typing import Dict, List, Any
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Any, Optional, Tuple
 try:
     import ladybug as lb
 except ImportError:
@@ -9,6 +11,9 @@ except ImportError:
         import kuzu as lb
     except ImportError:
         raise ImportError("Ladybug graph engine not found. Please run 'pip install ladybug'.")
+
+_QUERY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grafeando-read")
+_INGEST_BATCH_SIZE = 5000
 
 
 class GraphEngine:
@@ -22,9 +27,12 @@ class GraphEngine:
                 cwd = os.path.expanduser("~")
             db_path = os.environ.get("GRAFEANDO_DB_PATH", os.path.join(cwd, ".grafeando_db"))
         self.db_path = ":memory:" if db_path == ":memory:" else os.path.abspath(db_path)
+        self._query_lock = threading.Lock()
+        self._read_conns: Optional[List[Any]] = None
         self._init_db()
 
     def _init_db(self):
+        self._read_conns = None
         if self.db_path and self.db_path != ":memory:":
             db_dir = os.path.dirname(self.db_path)
             if db_dir and not os.path.exists(db_dir):
@@ -34,22 +42,57 @@ class GraphEngine:
                     pass
             try:
                 self.db = lb.Database(self.db_path)
-            except Exception:
-                # If opening legacy Kùzu or incompatible database format fails, reset file cleanly
-                try:
-                    if os.path.isdir(self.db_path):
-                        import shutil
-                        shutil.rmtree(self.db_path, ignore_errors=True)
-                    elif os.path.isfile(self.db_path):
-                        os.remove(self.db_path)
-                    self.db = lb.Database(self.db_path)
-                except Exception:
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if "lock" in err_msg:
+                    # Another Grafeando process holds the DB lock; fall back to in-memory without deleting its DB file
                     self.db_path = ":memory:"
                     self.db = lb.Database(":memory:")
+                else:
+                    # If opening legacy Kùzu or incompatible database format fails, reset file cleanly
+                    try:
+                        if os.path.isdir(self.db_path):
+                            import shutil
+                            shutil.rmtree(self.db_path, ignore_errors=True)
+                        elif os.path.isfile(self.db_path):
+                            os.remove(self.db_path)
+                        self.db = lb.Database(self.db_path)
+                    except Exception:
+                        self.db_path = ":memory:"
+                        self.db = lb.Database(":memory:")
         else:
             self.db = lb.Database(":memory:")
         self.conn = lb.Connection(self.db)
         self._create_schema()
+
+    def _get_read_conns(self, count: int) -> List[Any]:
+        if self._read_conns is None or len(self._read_conns) < count:
+            self._read_conns = [lb.Connection(self.db) for _ in range(max(4, count))]
+        return self._read_conns
+
+    def _execute_parallel_reads(self, queries: List[Tuple[str, Dict[str, Any]]]) -> List[List[Any]]:
+        """
+        Executes independent read-only Cypher queries concurrently across pre-allocated LadybugDB connections,
+        returning row lists in the exact input order for deterministic merging.
+        """
+        if not queries:
+            return []
+
+        with self._query_lock:
+            conns = self._get_read_conns(len(queries))
+
+            def _run_one(item: Tuple[int, Tuple[str, Dict[str, Any]]]) -> List[Any]:
+                idx, (cypher, params) = item
+                rows: List[Any] = []
+                try:
+                    res = conns[idx].execute(cypher, params)
+                    while res.has_next():
+                        rows.append(res.get_next())
+                except Exception:
+                    pass
+                return rows
+
+            return list(_QUERY_POOL.map(_run_one, enumerate(queries)))
 
     def _create_schema(self):
         # Create Node Tables
@@ -74,17 +117,53 @@ class GraphEngine:
                 pass
 
     def reset_database(self, new_path: str = ""):
-        """Re-initializes DB to clear existing nodes & edges."""
+        """Re-initializes DB connection (and switches path when new_path is provided)."""
         if new_path:
             self.db_path = ":memory:" if new_path == ":memory:" else os.path.abspath(new_path)
         self._init_db()
 
+    def clear_data(self):
+        """Removes existing nodes and edges before a full re-index so deleted entities do not linger."""
+        try:
+            self.conn.execute("MATCH (n) DETACH DELETE n")
+        except Exception:
+            pass
+
+    def _execute_batch(
+        self,
+        batch_cypher: str,
+        rows: List[Dict[str, Any]],
+        fallback_cypher: Optional[str] = None,
+    ) -> None:
+        if not rows:
+            return
+        for start in range(0, len(rows), _INGEST_BATCH_SIZE):
+            chunk = rows[start:start + _INGEST_BATCH_SIZE]
+            try:
+                self.conn.execute(batch_cypher, {"rows": chunk})
+            except Exception:
+                if fallback_cypher:
+                    for row in chunk:
+                        try:
+                            self.conn.execute(fallback_cypher, row)
+                        except Exception:
+                            pass
+
     def ingest_parse_data(self, parse_data: Dict[str, List[Dict[str, Any]]]):
         """
-        Ingests extracted files, classes, functions, calls, injects, renders, implements, and decorators into LadybugDB.
+        Pre-wires and deduplicates AST nodes & edges deterministically in memory, then bulk-ingests
+        into LadybugDB via batched UNWIND statements (preserving 100% identical graph structure).
         """
-        # Build in-memory lookup maps for instant PK resolution
-        func_map = {}
+        is_empty_db = False
+        try:
+            rc = self.conn.execute("MATCH (n) RETURN count(n)")
+            if rc.has_next() and int(rc.get_next()[0]) == 0:
+                is_empty_db = True
+        except Exception:
+            is_empty_db = False
+
+        # Build in-memory lookup maps for instant PK resolution (preserving exact last-write-wins order)
+        func_map: Dict[str, str] = {}
         for f in parse_data.get("functions", []):
             fid = str(f.get("id", "")).strip()
             if fid:
@@ -92,139 +171,128 @@ class GraphEngine:
                 if "qualified_name" in f and f["qualified_name"]:
                     func_map[f["qualified_name"]] = fid
 
-        class_map = {
+        class_map: Dict[str, str] = {
             c["name"]: str(c["id"]).strip()
             for c in parse_data.get("classes", [])
             if str(c.get("id", "")).strip()
         }
 
-        # Ingest Files
+        # 1. Deduplicate Nodes (first-seen wins, matching MERGE ... ON CREATE SET)
+        seen_files = set()
+        file_rows: List[Dict[str, Any]] = []
         for f in parse_data.get("files", []):
             fid = str(f.get("id", "")).strip()
-            if not fid:
+            if not fid or fid in seen_files:
                 continue
-            try:
-                self.conn.execute(
-                    "MERGE (fl:File {id: $id}) ON CREATE SET fl.path = $path, fl.language = $language",
-                    {"id": fid, "path": str(f.get("path", "")), "language": f.get("language", "unknown")}
-                )
-            except Exception as e:
-                pass
+            seen_files.add(fid)
+            file_rows.append({
+                "id": fid,
+                "path": str(f.get("path", "")),
+                "language": str(f.get("language", "unknown")),
+            })
 
-        # Ingest Classes / Structs / Interfaces / Tables
+        seen_classes = set()
+        class_rows: List[Dict[str, Any]] = []
         for cls in parse_data.get("classes", []):
             cid = str(cls.get("id", "")).strip()
-            if not cid:
+            if not cid or cid in seen_classes:
                 continue
-            try:
-                self.conn.execute(
-                    "MERGE (c:Class {id: $id}) ON CREATE SET c.name = $name, c.file_path = $file_path, c.category = $category",
-                    {
-                        "id": cid,
-                        "name": cls.get("name", ""),
-                        "file_path": cls.get("file_path", ""),
-                        "category": cls.get("category", "class")
-                    }
-                )
-            except Exception as e:
-                pass
+            seen_classes.add(cid)
+            class_rows.append({
+                "id": cid,
+                "name": str(cls.get("name", "")),
+                "file_path": str(cls.get("file_path", "")),
+                "category": str(cls.get("category", "class")),
+            })
 
-        # Ingest Functions / Methods / Hooks / Components / Endpoints / Procedures / Queries
+        seen_funcs = set()
+        func_rows: List[Dict[str, Any]] = []
         for func in parse_data.get("functions", []):
             fid = str(func.get("id", "")).strip()
-            if not fid:
+            if not fid or fid in seen_funcs:
                 continue
-            try:
-                self.conn.execute(
-                    "MERGE (f:Function {id: $id}) ON CREATE SET f.name = $name, f.qualified_name = $qualified_name, f.file_path = $file_path, f.start_line = $start_line, f.category = $category",
-                    {
-                        "id": fid,
-                        "name": func.get("name", ""),
-                        "qualified_name": func.get("qualified_name", func.get("name", "")),
-                        "file_path": func.get("file_path", ""),
-                        "start_line": int(func.get("start_line", 1)),
-                        "category": func.get("category", "function")
-                    }
-                )
-            except Exception as e:
-                pass
+            seen_funcs.add(fid)
+            fname = str(func.get("name", ""))
+            func_rows.append({
+                "id": fid,
+                "name": fname,
+                "qualified_name": str(func.get("qualified_name", fname) or fname),
+                "file_path": str(func.get("file_path", "")),
+                "start_line": int(func.get("start_line", 1)),
+                "category": str(func.get("category", "function")),
+            })
 
-        # Ingest Decorators
+        seen_decs = set()
+        dec_rows: List[Dict[str, Any]] = []
         for dec in parse_data.get("decorators", []):
             did = str(dec.get("id", "")).strip()
-            if not did:
+            if not did or did in seen_decs:
                 continue
-            try:
-                self.conn.execute(
-                    "MERGE (d:Decorator {id: $id, name: $name, target_id: $target_id, file_path: $file_path})",
-                    {
-                        "id": did,
-                        "name": dec.get("name", ""),
-                        "target_id": dec.get("target_id", ""),
-                        "file_path": dec.get("file_path", "")
-                    }
-                )
-            except Exception as e:
-                pass
+            seen_decs.add(did)
+            dec_rows.append({
+                "id": did,
+                "name": str(dec.get("name", "")),
+                "target_id": str(dec.get("target_id", "")),
+                "file_path": str(dec.get("file_path", "")),
+            })
 
-        # Ingest CONTAINS (Class -> Function)
+        # 2. Pre-resolve and deduplicate Edges in deterministic order
+        seen_contains = set()
+        contains_rows: List[Dict[str, str]] = []
         for rel in parse_data.get("contains", []):
             cid = str(rel.get("class_id", "")).strip()
             fid = str(rel.get("function_id", "")).strip()
-            if not cid or not fid:
+            if not cid or not fid or (cid, fid) in seen_contains:
                 continue
-            try:
-                self.conn.execute(
-                    "MATCH (c:Class {id: $class_id}), (f:Function {id: $function_id}) MERGE (c)-[:CONTAINS]->(f)",
-                    {"class_id": cid, "function_id": fid}
-                )
-            except Exception:
-                pass
+            if is_empty_db and (cid not in seen_classes or fid not in seen_funcs):
+                continue
+            seen_contains.add((cid, fid))
+            contains_rows.append({"u": cid, "v": fid})
 
-        # Ingest CALLS (Function -> Function OR Function -> Class/Table) using direct PK lookups
+        seen_calls_fn = set()
+        calls_fn_rows: List[Dict[str, str]] = []
+        seen_calls_cls = set()
+        calls_cls_rows: List[Dict[str, str]] = []
         for call in parse_data.get("calls", []):
             caller_id = str(call.get("caller_id", "")).strip()
             callee_name = str(call.get("callee_name", "")).strip()
             if not caller_id or not callee_name:
+                continue
+            if is_empty_db and caller_id not in seen_funcs:
                 continue
 
             target_func_id = func_map.get(callee_name)
             target_class_id = class_map.get(callee_name)
 
             if target_func_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (caller:Function {id: $caller_id}), (callee:Function {id: $target_id}) MERGE (caller)-[:CALLS]->(callee)",
-                        {"caller_id": caller_id, "target_id": target_func_id}
-                    )
-                except Exception:
-                    pass
+                if (caller_id, target_func_id) not in seen_calls_fn:
+                    seen_calls_fn.add((caller_id, target_func_id))
+                    calls_fn_rows.append({"u": caller_id, "v": target_func_id})
             elif target_class_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (caller:Function {id: $caller_id}), (callee:Class {id: $target_id}) MERGE (caller)-[:CALLS]->(callee)",
-                        {"caller_id": caller_id, "target_id": target_class_id}
-                    )
-                except Exception:
-                    pass
+                if (caller_id, target_class_id) not in seen_calls_cls:
+                    seen_calls_cls.add((caller_id, target_class_id))
+                    calls_cls_rows.append({"u": caller_id, "v": target_class_id})
 
-        # Ingest RENDERS (React Component -> Component)
+        seen_renders = set()
+        renders_rows: List[Dict[str, str]] = []
         for ren in parse_data.get("renders", []):
             parent_id = str(ren.get("parent_func_id", "")).strip()
             rendered_comp = str(ren.get("rendered_component_name", "")).strip()
             if not parent_id or not rendered_comp:
                 continue
+            if is_empty_db and parent_id not in seen_funcs:
+                continue
             target_func_id = func_map.get(rendered_comp)
-            if target_func_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (parent:Function {id: $parent_id}), (child:Function {id: $target_id}) MERGE (parent)-[:RENDERS]->(child)",
-                        {"parent_id": parent_id, "target_id": target_func_id}
-                    )
-                except Exception:
-                    pass
+            if target_func_id and (parent_id, target_func_id) not in seen_renders:
+                seen_renders.add((parent_id, target_func_id))
+                renders_rows.append({"u": parent_id, "v": target_func_id})
 
-        # Ingest INJECTS (NestJS / FastAPI / Spring / Foreign Keys)
+        seen_inj_c2c = set()
+        inj_c2c_rows: List[Dict[str, str]] = []
+        seen_inj_f2c = set()
+        inj_f2c_rows: List[Dict[str, str]] = []
+        seen_inj_f2f = set()
+        inj_f2f_rows: List[Dict[str, str]] = []
         for inj in parse_data.get("injects", []):
             inj_id = str(inj.get("injector_id", "")).strip()
             target_name = str(inj.get("target_class_name", "")).strip()
@@ -235,144 +303,212 @@ class GraphEngine:
             target_func_id = func_map.get(target_name)
 
             if target_class_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (inj:Class {id: $inj_id}), (target:Class {id: $target_id}) MERGE (inj)-[:INJECTS]->(target)",
-                        {"inj_id": inj_id, "target_id": target_class_id}
-                    )
-                except Exception:
-                    pass
-                try:
-                    self.conn.execute(
-                        "MATCH (inj:Function {id: $inj_id}), (target:Class {id: $target_id}) MERGE (inj)-[:INJECTS]->(target)",
-                        {"inj_id": inj_id, "target_id": target_class_id}
-                    )
-                except Exception:
-                    pass
+                if (not is_empty_db or inj_id in seen_classes) and (inj_id, target_class_id) not in seen_inj_c2c:
+                    seen_inj_c2c.add((inj_id, target_class_id))
+                    inj_c2c_rows.append({"u": inj_id, "v": target_class_id})
+                if (not is_empty_db or inj_id in seen_funcs) and (inj_id, target_class_id) not in seen_inj_f2c:
+                    seen_inj_f2c.add((inj_id, target_class_id))
+                    inj_f2c_rows.append({"u": inj_id, "v": target_class_id})
             elif target_func_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (inj:Function {id: $inj_id}), (target:Function {id: $target_id}) MERGE (inj)-[:INJECTS]->(target)",
-                        {"inj_id": inj_id, "target_id": target_func_id}
-                    )
-                except Exception:
-                    pass
+                if (not is_empty_db or inj_id in seen_funcs) and (inj_id, target_func_id) not in seen_inj_f2f:
+                    seen_inj_f2f.add((inj_id, target_func_id))
+                    inj_f2f_rows.append({"u": inj_id, "v": target_func_id})
 
-        # Ingest IMPLEMENTS (Class -> Interface Class)
+        seen_impl = set()
+        impl_rows: List[Dict[str, str]] = []
         for imp in parse_data.get("implements", []):
             cid = str(imp.get("class_id", "")).strip()
             iface_name = str(imp.get("interface_name", "")).strip()
             if not cid or not iface_name:
                 continue
-
+            if is_empty_db and cid not in seen_classes:
+                continue
             target_iface_id = class_map.get(iface_name)
-            if target_iface_id:
-                try:
-                    self.conn.execute(
-                        "MATCH (c:Class {id: $cid}), (iface:Class {id: $target_id}) MERGE (c)-[:IMPLEMENTS]->(iface)",
-                        {"cid": cid, "target_id": target_iface_id}
-                    )
-                except Exception:
-                    pass
+            if target_iface_id and (cid, target_iface_id) not in seen_impl:
+                seen_impl.add((cid, target_iface_id))
+                impl_rows.append({"u": cid, "v": target_iface_id})
+
+        # 3. Bulk Ingest Nodes & Edges via Batched UNWIND
+        if is_empty_db:
+            self._execute_batch(
+                "UNWIND $rows AS r CREATE (fl:File {id: r.id, path: r.path, language: r.language})",
+                file_rows,
+                "MERGE (fl:File {id: $id}) ON CREATE SET fl.path = $path, fl.language = $language",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r CREATE (c:Class {id: r.id, name: r.name, file_path: r.file_path, category: r.category})",
+                class_rows,
+                "MERGE (c:Class {id: $id}) ON CREATE SET c.name = $name, c.file_path = $file_path, c.category = $category",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r CREATE (f:Function {id: r.id, name: r.name, qualified_name: r.qualified_name, file_path: r.file_path, start_line: r.start_line, category: r.category})",
+                func_rows,
+                "MERGE (f:Function {id: $id}) ON CREATE SET f.name = $name, f.qualified_name = $qualified_name, f.file_path = $file_path, f.start_line = $start_line, f.category = $category",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r CREATE (d:Decorator {id: r.id, name: r.name, target_id: r.target_id, file_path: r.file_path})",
+                dec_rows,
+                "MERGE (d:Decorator {id: $id, name: $name, target_id: $target_id, file_path: $file_path})",
+            )
+            edge_op = "CREATE"
+        else:
+            self._execute_batch(
+                "UNWIND $rows AS r MERGE (fl:File {id: r.id}) ON CREATE SET fl.path = r.path, fl.language = r.language",
+                file_rows,
+                "MERGE (fl:File {id: $id}) ON CREATE SET fl.path = $path, fl.language = $language",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r MERGE (c:Class {id: r.id}) ON CREATE SET c.name = r.name, c.file_path = r.file_path, c.category = r.category",
+                class_rows,
+                "MERGE (c:Class {id: $id}) ON CREATE SET c.name = $name, c.file_path = $file_path, c.category = $category",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r MERGE (f:Function {id: r.id}) ON CREATE SET f.name = r.name, f.qualified_name = r.qualified_name, f.file_path = r.file_path, f.start_line = r.start_line, f.category = r.category",
+                func_rows,
+                "MERGE (f:Function {id: $id}) ON CREATE SET f.name = $name, f.qualified_name = $qualified_name, f.file_path = $file_path, f.start_line = $start_line, f.category = $category",
+            )
+            self._execute_batch(
+                "UNWIND $rows AS r MERGE (d:Decorator {id: r.id}) ON CREATE SET d.name = r.name, d.target_id = r.target_id, d.file_path = r.file_path",
+                dec_rows,
+                "MERGE (d:Decorator {id: $id, name: $name, target_id: $target_id, file_path: $file_path})",
+            )
+            edge_op = "MERGE"
+
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (c:Class {{id: r.u}}), (f:Function {{id: r.v}}) {edge_op} (c)-[:CONTAINS]->(f)",
+            contains_rows,
+            "MATCH (c:Class {id: $u}), (f:Function {id: $v}) MERGE (c)-[:CONTAINS]->(f)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (caller:Function {{id: r.u}}), (callee:Function {{id: r.v}}) {edge_op} (caller)-[:CALLS]->(callee)",
+            calls_fn_rows,
+            "MATCH (caller:Function {id: $u}), (callee:Function {id: $v}) MERGE (caller)-[:CALLS]->(callee)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (caller:Function {{id: r.u}}), (callee:Class {{id: r.v}}) {edge_op} (caller)-[:CALLS]->(callee)",
+            calls_cls_rows,
+            "MATCH (caller:Function {id: $u}), (callee:Class {id: $v}) MERGE (caller)-[:CALLS]->(callee)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (parent:Function {{id: r.u}}), (child:Function {{id: r.v}}) {edge_op} (parent)-[:RENDERS]->(child)",
+            renders_rows,
+            "MATCH (parent:Function {id: $u}), (child:Function {id: $v}) MERGE (parent)-[:RENDERS]->(child)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (inj:Class {{id: r.u}}), (target:Class {{id: r.v}}) {edge_op} (inj)-[:INJECTS]->(target)",
+            inj_c2c_rows,
+            "MATCH (inj:Class {id: $u}), (target:Class {id: $v}) MERGE (inj)-[:INJECTS]->(target)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (inj:Function {{id: r.u}}), (target:Class {{id: r.v}}) {edge_op} (inj)-[:INJECTS]->(target)",
+            inj_f2c_rows,
+            "MATCH (inj:Function {id: $u}), (target:Class {id: $v}) MERGE (inj)-[:INJECTS]->(target)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (inj:Function {{id: r.u}}), (target:Function {{id: r.v}}) {edge_op} (inj)-[:INJECTS]->(target)",
+            inj_f2f_rows,
+            "MATCH (inj:Function {id: $u}), (target:Function {id: $v}) MERGE (inj)-[:INJECTS]->(target)",
+        )
+        self._execute_batch(
+            f"UNWIND $rows AS r MATCH (c:Class {{id: r.u}}), (iface:Class {{id: r.v}}) {edge_op} (c)-[:IMPLEMENTS]->(iface)",
+            impl_rows,
+            "MATCH (c:Class {id: $u}), (iface:Class {id: $v}) MERGE (c)-[:IMPLEMENTS]->(iface)",
+        )
+
+    @staticmethod
+    def _build_caller_queries(symbol_name: str, depth: int) -> List[Tuple[str, Dict[str, Any]]]:
+        depth = max(1, min(depth, 10))
+        query_func = f"""
+        MATCH (target:Function)<-[:CALLS|RENDERS*1..{depth}]-(caller:Function)
+        WHERE target.name = $name OR target.id = $name OR target.qualified_name = $name
+        RETURN DISTINCT caller.id AS id, caller.name AS name, caller.file_path AS file_path, caller.start_line AS start_line, caller.category AS category
+        ORDER BY id
+        """
+        query_cls = f"""
+        MATCH (target:Class)<-[:CALLS*1..{depth}]-(caller:Function)
+        WHERE target.name = $name OR target.id = $name
+        RETURN DISTINCT caller.id AS id, caller.name AS name, caller.file_path AS file_path, caller.start_line AS start_line, caller.category AS category
+        ORDER BY id
+        """
+        return [(query_func, {"name": symbol_name}), (query_cls, {"name": symbol_name})]
+
+    @staticmethod
+    def _build_injection_queries(class_name: str) -> List[Tuple[str, Dict[str, Any]]]:
+        q1 = """
+        MATCH (injector:Class)-[:INJECTS]->(target:Class)
+        WHERE target.name = $name OR target.id = $name
+        RETURN DISTINCT injector.id AS id, injector.name AS name, injector.file_path AS file_path, injector.category AS category
+        ORDER BY id
+        """
+        q2 = """
+        MATCH (injector:Function)-[:INJECTS]->(target:Function)
+        WHERE target.name = $name OR target.id = $name
+        RETURN DISTINCT injector.id AS id, injector.name AS name, injector.file_path AS file_path, injector.category AS category
+        ORDER BY id
+        """
+        return [(q1, {"name": class_name}), (q2, {"name": class_name})]
+
+    @staticmethod
+    def _merge_caller_rows(row_groups: List[List[Any]]) -> List[Dict[str, Any]]:
+        seen_ids = set()
+        results_list: List[Dict[str, Any]] = []
+        for rows in row_groups:
+            for row in rows:
+                cid = row[0]
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    results_list.append({
+                        "id": cid,
+                        "name": row[1],
+                        "file_path": row[2],
+                        "start_line": row[3],
+                        "category": row[4],
+                    })
+        return results_list
+
+    @staticmethod
+    def _merge_injection_rows(row_groups: List[List[Any]]) -> List[Dict[str, Any]]:
+        seen_ids = set()
+        results_list: List[Dict[str, Any]] = []
+        for rows in row_groups:
+            for row in rows:
+                iid = row[0]
+                if iid not in seen_ids:
+                    seen_ids.add(iid)
+                    results_list.append({
+                        "id": iid,
+                        "name": row[1],
+                        "file_path": row[2],
+                        "category": row[3],
+                    })
+        return results_list
+
+    def consult_symbol(self, symbol_name: str, depth: int = 3) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Executes caller blast-radius and DI injection queries concurrently in a single 4-way parallel wave,
+        returning deterministic (callers, injections) lists.
+        """
+        caller_qs = self._build_caller_queries(symbol_name, depth)
+        inj_qs = self._build_injection_queries(symbol_name)
+        all_rows = self._execute_parallel_reads(caller_qs + inj_qs)
+        callers = self._merge_caller_rows(all_rows[:2])
+        injections = self._merge_injection_rows(all_rows[2:])
+        return callers, injections
 
     def get_blast_radius(self, function_name: str, depth: int = 3) -> List[Dict[str, Any]]:
         """
         Finds all functions/components/queries that directly or indirectly depend on function_name or table_name
         up to `depth` levels deep across CALLS and RENDERS relationships.
         """
-        depth = max(1, min(depth, 10))
-        results_list = []
-
-        # 1. Query Function targets
-        query_func = f"""
-        MATCH (target:Function)<-[:CALLS|RENDERS*1..{depth}]-(caller:Function)
-        WHERE target.name = $name OR target.id = $name OR target.qualified_name = $name
-        RETURN DISTINCT caller.id AS id, caller.name AS name, caller.file_path AS file_path, caller.start_line AS start_line, caller.category AS category
-        """
-        try:
-            res = self.conn.execute(query_func, {"name": function_name})
-            while res.has_next():
-                row = res.get_next()
-                results_list.append({
-                    "id": row[0],
-                    "name": row[1],
-                    "file_path": row[2],
-                    "start_line": row[3],
-                    "category": row[4]
-                })
-        except Exception:
-            pass
-
-        # 2. Query Class / Table targets called by Functions
-        query_cls = f"""
-        MATCH (target:Class)<-[:CALLS*1..{depth}]-(caller:Function)
-        WHERE target.name = $name OR target.id = $name
-        RETURN DISTINCT caller.id AS id, caller.name AS name, caller.file_path AS file_path, caller.start_line AS start_line, caller.category AS category
-        """
-        try:
-            res = self.conn.execute(query_cls, {"name": function_name})
-            while res.has_next():
-                row = res.get_next()
-                item = {
-                    "id": row[0],
-                    "name": row[1],
-                    "file_path": row[2],
-                    "start_line": row[3],
-                    "category": row[4]
-                }
-                if item not in results_list:
-                    results_list.append(item)
-        except Exception:
-            pass
-
-        return results_list
+        row_groups = self._execute_parallel_reads(self._build_caller_queries(function_name, depth))
+        return self._merge_caller_rows(row_groups)
 
     def get_injection_dependencies(self, class_name: str) -> List[Dict[str, Any]]:
         """
         Finds classes or functions (Controllers/Services/Tables/Packages) that inject or reference class_name.
         """
-        results_list = []
-        # Class -> Class / Table -> Table
-        q1 = """
-        MATCH (injector:Class)-[:INJECTS]->(target:Class)
-        WHERE target.name = $name OR target.id = $name
-        RETURN DISTINCT injector.id AS id, injector.name AS name, injector.file_path AS file_path, injector.category AS category
-        """
-        try:
-            res = self.conn.execute(q1, {"name": class_name})
-            while res.has_next():
-                row = res.get_next()
-                results_list.append({
-                    "id": row[0],
-                    "name": row[1],
-                    "file_path": row[2],
-                    "category": row[3]
-                })
-        except Exception:
-            pass
-
-        # Function -> Function (e.g. FastAPI Depends)
-        q2 = """
-        MATCH (injector:Function)-[:INJECTS]->(target:Function)
-        WHERE target.name = $name OR target.id = $name
-        RETURN DISTINCT injector.id AS id, injector.name AS name, injector.file_path AS file_path, injector.category AS category
-        """
-        try:
-            res = self.conn.execute(q2, {"name": class_name})
-            while res.has_next():
-                row = res.get_next()
-                item = {
-                    "id": row[0],
-                    "name": row[1],
-                    "file_path": row[2],
-                    "category": row[3]
-                }
-                if item not in results_list:
-                    results_list.append(item)
-        except Exception:
-            pass
-
-        return results_list
+        row_groups = self._execute_parallel_reads(self._build_injection_queries(class_name))
+        return self._merge_injection_rows(row_groups)
 
     def export_graph_data(self) -> Dict[str, Any]:
         """

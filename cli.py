@@ -180,23 +180,24 @@ description: Local multi-language graph context engine for blast radius analysis
 Use `grafeando` to query code change blast radius and dependency relationships before editing files.
 
 ## Available MCP Tools
-- `index_codebase(path)`: Indexes source code, AST entities, call graphs, React components, and dependency injections into LadybugDB graph database.
+- `check_repo_sync(path=".", auto_pull=True)`: Verifies repository and Grafeando MCP freshness against remote upstream and safely fast-forward pulls updates when the working tree is clean.
+- `index_codebase(path)`: Indexes source code, AST entities, call graphs, React components, and dependency injections into LadybugDB graph database (parallel AST scan + batched graph wiring).
 - `get_blast_radius(symbol_name, depth=3)`: Calculates impact radius for functions, components, services, or SQL tables.
 - `export_graph_html(output_file)`: Exports an interactive standalone HTML graph visualizer with multi-select filters, 300 random node default limit with Show More pagination, search, and blast radius inspector.
 """)
         print(f"✅ Installed Assistant Skill at: {skill_file}")
 
         agents_file = agents_dir / "AGENTS.md"
-        rule_content = """
-## grafeando
+        rule_section = """## grafeando
 
 This project uses Grafeando graph context engine for AST dependency mapping, call graph analysis, and blast radius calculations.
 
 Rules:
+- At the start of a session (or when a sync notice appears), call `check_repo_sync(path=".", auto_pull=True)` to pull the latest repository and Grafeando MCP updates when the working tree is clean.
 - Before modifying shared functions, classes, components, services, or database schemas, call `get_blast_radius(symbol_name, depth=3)` to assess downstream impact.
 - For codebase, architecture, or relationship queries, run `index_codebase(".")` if not indexed, and query the graph instead of reading raw files or running blanket greps.
 - Review blast radius results to inspect dependent callers and imports, ensuring zero breaking changes.
-- After creating new modules, services, or exports, trigger `index_codebase(".")` to keep the AST context engine updated.
+- After creating new modules, services, or exports (or after pulling upstream updates), trigger `index_codebase(".")` to keep the AST context engine updated.
 """
         existing_content = ""
         if agents_file.exists():
@@ -204,9 +205,24 @@ Rules:
                 existing_content = f.read()
 
         if "## grafeando" not in existing_content:
+            prefix = "\n" if existing_content and not existing_content.endswith("\n") else ""
             with open(agents_file, "a", encoding="utf-8") as f:
-                f.write(rule_content)
+                f.write(prefix + rule_section)
             print(f"✅ Installed AGENTS.md rule at: {agents_file}")
+        elif "check_repo_sync" not in existing_content:
+            import re
+            updated_content = re.sub(
+                r"## grafeando\b.*?(?=\n## |\Z)",
+                rule_section.rstrip("\n"),
+                existing_content,
+                count=1,
+                flags=re.DOTALL,
+            )
+            if not updated_content.endswith("\n"):
+                updated_content += "\n"
+            with open(agents_file, "w", encoding="utf-8") as f:
+                f.write(updated_content)
+            print(f"✅ Updated AGENTS.md rule with sync policy at: {agents_file}")
     except Exception as e:
         print(f"⚠️ Could not write skill or rule file: {e}")
 
