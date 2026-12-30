@@ -29,7 +29,21 @@ It also cuts AI token usage by **99.9%**, making AI responses **faster and much 
 
 ---
 
-## ⚡ Quickstart (1-Line Install)
+## ⚡ Quickstart
+
+### 🪐 Google Antigravity Plugin (Recommended for Antigravity)
+
+Install the complete **Grafeando** bundle (MCP Server + `grafeando` Skill + always-on blast-radius `AGENTS.md` Rules) directly via the Antigravity CLI:
+
+```bash
+agy plugin install https://github.com/daniel72584/grafeando
+```
+
+Once installed in **Google Antigravity**, dependencies auto-bootstrap on first launch inside `${PLUGIN_DATA}` if `grafeando` is not already on your `PATH`, and you can start right away with the plugin's starter prompts or `/grafeando`.
+
+---
+
+### 🖥️ 1-Line Install (All AI IDEs)
 
 > 💡 **Recommended Step 1**: Create and activate a Python Virtual Environment before installing to ensure zero package conflicts:
 > ```bash

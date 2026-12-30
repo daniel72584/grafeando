@@ -4,7 +4,9 @@ setup(
     name="grafeando",
     version="1.0.0",
     description="Local Multi-Language Code Context Engine MCP Server for Blast Radius Analysis & Token Savings",
-    author="Grafeando Team",
+    author="Daniel Ortiz",
+    author_email="daniel72584@gmail.com",
+    url="https://daniel72584.github.io/grafeando",
     packages=find_packages(),
     py_modules=["server", "parser", "graph_engine", "cli", "web_api"],
     install_requires=[
