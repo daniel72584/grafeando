@@ -1,0 +1,32 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "grafeando",
+  "displayName": "Grafeando",
+  "version": "1.0.0",
+  "description": "Local multi-language AST dependency graph and MCP server for 3-hop blast radius analysis, call graph queries, interactive HTML visualization, and token reduction.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Index this codebase with Grafeando and summarize how its core modules connect",
+    "Check the 3-hop blast radius before modifying a shared function, component, or SQL table",
+    "Export an interactive HTML dependency graph explorer for this workspace"
+  ],
+  "author": {
+    "name": "Daniel Ortiz",
+    "email": "daniel72584@gmail.com",
+    "url": "https://github.com/daniel72584"
+  },
+  "homepage": "https://daniel72584.github.io/grafeando",
+  "repository": "https://github.com/daniel72584/grafeando",
+  "license": "MIT",
+  "keywords": [
+    "ast",
+    "code-graph",
+    "blast-radius",
+    "call-graph",
+    "dependency-graph",
+    "mcp",
+    "ladybugdb",
+    "context-engine",
+    "refactoring"
+  ]
+}
